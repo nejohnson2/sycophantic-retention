@@ -47,46 +47,74 @@ def download_wildchat(
         logger.info("Resuming from chunk %d (%d rows already downloaded)", start_chunk, start_chunk * chunk_size)
 
     logger.info("Streaming dataset: %s", dataset_name)
-    ds = load_dataset(dataset_name, split="train", streaming=True)
 
     rows_buffer = []
     chunk_idx = start_chunk
-    rows_seen = 0
+    rows_seen = start_chunk * chunk_size
     saved_paths = list(completed_chunks)
-
     total = max_rows or None
-    ds_iter = iter(ds)
-    pbar = tqdm(ds_iter, desc="Downloading", total=total, unit="rows")
+    max_retries = 10
+    retry_count = 0
+
+    pbar = tqdm(desc="Downloading", total=total, initial=rows_seen, unit="rows")
+
+    def _make_iter(skip_rows: int):
+        ds = load_dataset(dataset_name, split="train", streaming=True)
+        if skip_rows:
+            ds = ds.skip(skip_rows)
+        return ds, iter(ds)
+
+    ds, ds_iter = _make_iter(rows_seen)
 
     try:
-        for row in pbar:
-            rows_seen += 1
+        while True:
+            try:
+                for row in ds_iter:
+                    rows_seen += 1
+                    rows_buffer.append(row)
+                    pbar.update(1)
 
-            # Skip rows already downloaded in previous chunks
-            if rows_seen <= start_chunk * chunk_size:
-                continue
+                    if len(rows_buffer) >= chunk_size:
+                        path = _save_chunk(rows_buffer, output_dir, chunk_idx)
+                        saved_paths.append(str(path))
+                        _save_checkpoint(checkpoint_path, saved_paths)
+                        chunk_idx += 1
+                        rows_buffer = []
+                        retry_count = 0
+                        pbar.set_postfix(chunks=chunk_idx)
 
-            rows_buffer.append(row)
-
-            if len(rows_buffer) >= chunk_size:
-                path = _save_chunk(rows_buffer, output_dir, chunk_idx)
-                saved_paths.append(str(path))
-                _save_checkpoint(checkpoint_path, saved_paths)
-                chunk_idx += 1
+                    if max_rows and rows_seen >= max_rows:
+                        break
+                break  # clean exit
+            except (RuntimeError, OSError, ConnectionError) as e:
+                retry_count += 1
+                if retry_count > max_retries:
+                    raise
+                logger.warning(
+                    "Stream connection lost at row %d (%s). Reconnecting (%d/%d)…",
+                    rows_seen, e, retry_count, max_retries,
+                )
+                # Discard partial buffer and resume from last saved checkpoint
                 rows_buffer = []
-                pbar.set_postfix(chunks=chunk_idx)
-
-            if max_rows and rows_seen >= max_rows:
-                break
+                resume_from = chunk_idx * chunk_size
+                rows_seen = resume_from
+                pbar.n = resume_from
+                pbar.refresh()
+                logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
+                try:
+                    del ds_iter, ds
+                except Exception:
+                    pass
+                logging.getLogger("huggingface_hub.utils._http").setLevel(logging.WARNING)
+                ds, ds_iter = _make_iter(resume_from)
     finally:
         # Suppress harmless HF HTTP retry warnings during iterator cleanup.
-        # The download is already complete; these fire when the streaming
-        # connection is torn down during GC and are not actionable.
         logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
         pbar.close()
-        if hasattr(ds_iter, "close"):
-            ds_iter.close()
-        del ds_iter, ds
+        try:
+            del ds_iter, ds
+        except Exception:
+            pass
 
     # Save final partial chunk
     if rows_buffer:
